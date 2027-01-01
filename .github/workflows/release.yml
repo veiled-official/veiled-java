@@ -21,8 +21,24 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Compile with javac -Xlint:all -Werror
+        run: |
+          mkdir -p target/classes target/test-classes target/example-classes
+          javac -Xlint:all -Werror --release 21 -d target/classes $(find src/main/java -name '*.java')
+          javac -Xlint:all -Werror --release 21 -cp target/classes -d target/test-classes $(find src/test/java -name '*.java')
+          javac -Xlint:all -Werror --release 21 -cp target/classes -d target/example-classes examples/reference-bot/ReferenceBot.java
+
+      - name: Run Unit, Ed25519, and JDA Compat Tests
+        run: |
+          java -cp target/classes:target/test-classes lol.veiled.sdk.VeiledConformanceTest --unit-only
+
       - name: Build JAR, Sources, and Javadoc
         run: mvn -B -ntp clean package
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          cp pom.xml target/pom.xml
+          (cd target && sha256sum veiled-java-*.jar pom.xml > SHA256SUMS.txt)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -32,3 +48,5 @@ jobs:
             target/veiled-java-*.jar
             target/veiled-java-*-sources.jar
             target/veiled-java-*-javadoc.jar
+            pom.xml
+            target/SHA256SUMS.txt
