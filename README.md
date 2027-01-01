@@ -87,3 +87,15 @@ java -cp target/classes:target/test-classes lol.veiled.sdk.VeiledConformanceTest
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Maven Central releases
+
+Tagged releases publish `lol.veiled:veiled-java` through the Sonatype Central Portal and create a GitHub Release with the binary, sources, and Javadoc JARs. Publishing runs only for a pushed `v*` tag. The Central Portal publisher automatically submits and waits for the deployment to reach the published state.
+
+Before creating a release tag, verify the `lol.veiled` namespace in the Central Portal and add these GitHub Actions organization or repository secrets to `veiled-official/veiled-java`:
+
+- `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD` are the username and password from a generated Central Portal user token, not the account login.
+- `MAVEN_GPG_PRIVATE_KEY` is the ASCII-armored private key for a public key distributed to a public key server and associated with the Central Portal publisher.
+- `MAVEN_GPG_PASSPHRASE` is the passphrase for that private key. Use a dedicated release key and keep all four values in GitHub Actions secrets.
+
+The release workflow fails before signing or publishing when any required secret is absent. It signs the POM, binary JAR, sources JAR, and Javadoc JAR, then the Central Portal plugin generates checksums and publishes the bundle. A tag is immutable after publication, so confirm the namespace, credentials, and signing key before pushing one. Pull requests and branch builds do not publish to Maven Central.
