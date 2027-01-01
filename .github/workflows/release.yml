@@ -30,3 +30,5 @@ jobs:
           generate_release_notes: true
           files: |
             target/veiled-java-*.jar
+            target/veiled-java-*-sources.jar
+            target/veiled-java-*-javadoc.jar
