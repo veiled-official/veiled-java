@@ -290,8 +290,10 @@ public final class VeiledConformanceTest {
         CountDownLatch membersLatch = new CountDownLatch(1);
         CountDownLatch resumedLatch = new CountDownLatch(1);
         AtomicReference<String> sessionRef = new AtomicReference<>();
+        long sequence;
 
         try (VeiledGatewayClient gw = new VeiledGatewayClient(TEST_TOKEN, gatewayUrl, 513)) {
+            assertTrue(gw.connectResuming("", -1).isCompletedExceptionally(), "Invalid resume rejected");
             gw.onDispatch((event, data) -> {
                 switch (event) {
                     case "READY" -> {
@@ -319,7 +321,13 @@ public final class VeiledConformanceTest {
 
             gw.updateVoiceState("200001", "400002", false, false).get(5, TimeUnit.SECONDS);
 
-            gw.sendResume(sessionRef.get(), gw.getSequence()).get(5, TimeUnit.SECONDS);
+            sequence = gw.getSequence();
+        }
+        try (VeiledGatewayClient resumed = new VeiledGatewayClient(TEST_TOKEN, gatewayUrl, 513)) {
+            resumed.onDispatch((event, data) -> {
+                if ("RESUMED".equals(event)) resumedLatch.countDown();
+            });
+            resumed.connectResuming(sessionRef.get(), sequence).get(5, TimeUnit.SECONDS);
             assertTrue(resumedLatch.await(5, TimeUnit.SECONDS), "Gateway RESUMED received");
             pass("Gateway v10 zlib-stream (HELLO, IDENTIFY, READY, HEARTBEAT/ACK, MEMBERS, VOICE, RESUME)");
         }
