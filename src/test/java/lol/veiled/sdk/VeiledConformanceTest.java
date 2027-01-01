@@ -1,6 +1,9 @@
 package lol.veiled.sdk;
 
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -17,6 +20,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lol.veiled.sdk.compat.VeiledJdaCompat;
 
@@ -38,6 +42,7 @@ public final class VeiledConformanceTest {
         testJsonRoundTrip();
         testEd25519SignAndVerify();
         testJdaCompatUrlRewriting();
+        testRestErrorNormalizationRateLimitAndAuditLogHeader();
 
         if (!unitOnly) {
             Path serverScript = resolveConformanceServerPath();
@@ -124,6 +129,140 @@ public final class VeiledConformanceTest {
                 VeiledJdaCompat.rewriteUri(URI.create("https://discord.com/api/v10/users/@me")),
                 "Rewrite URI helper");
         pass("VeiledJdaCompat URL rewriting");
+    }
+
+    private static void testRestErrorNormalizationRateLimitAndAuditLogHeader() throws Exception {
+        AtomicInteger retrySuccessCalls = new AtomicInteger(0);
+        AtomicInteger retryExhaustCalls = new AtomicInteger(0);
+        AtomicReference<String> capturedAuditReason = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/v10/err/400", ex -> sendJson(ex, 400, "{\"code\":50035,\"message\":\"Invalid Form Body\"}"));
+        server.createContext("/api/v10/err/401", ex -> sendJson(ex, 401, "{\"code\":0,\"message\":\"401: Unauthorized\"}"));
+        server.createContext("/api/v10/err/403", ex -> sendJson(ex, 403, "{\"code\":50013,\"message\":\"Missing Permissions\"}"));
+        server.createContext("/api/v10/err/404", ex -> sendJson(ex, 404, "{\"code\":10003,\"message\":\"Unknown Channel\"}"));
+        server.createContext("/api/v10/err/500", ex -> sendJson(ex, 500, "{\"code\":0,\"message\":\"Internal Server Error\"}"));
+        server.createContext("/api/v10/err/501", ex -> sendJson(ex, 501, "{\"code\":0,\"message\":\"Not Implemented\"}"));
+        server.createContext("/api/v10/err/plain500", ex -> {
+            byte[] bytes = "upstream error".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "text/plain");
+            ex.sendResponseHeaders(500, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.createContext("/api/v10/rl/recover", ex -> {
+            int attempt = retrySuccessCalls.incrementAndGet();
+            if (attempt < 3) {
+                ex.getResponseHeaders().set("Retry-After", "0.01");
+                sendJson(ex, 429, "{\"message\":\"You are being rate limited.\",\"retry_after\":0.01}");
+            } else {
+                sendJson(ex, 200, "{\"ok\":true,\"attempt\":" + attempt + "}");
+            }
+        });
+        server.createContext("/api/v10/rl/exhaust", ex -> {
+            retryExhaustCalls.incrementAndGet();
+            ex.getResponseHeaders().set("Retry-After", "0.01");
+            sendJson(ex, 429, "{\"message\":\"You are being rate limited.\",\"retry_after\":0.01}");
+        });
+        server.createContext("/api/v10/audit", ex -> {
+            capturedAuditReason.set(ex.getRequestHeaders().getFirst("X-Audit-Log-Reason"));
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        server.start();
+
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/api/v10";
+
+            try (VeiledRestClient rest = new VeiledRestClient(TEST_TOKEN, baseUrl, 0)) {
+                int[][] expectedErrors = new int[][] {
+                        {400, 50035},
+                        {401, 0},
+                        {403, 50013},
+                        {404, 10003},
+                        {500, 0},
+                        {501, 0}
+                };
+                String[] expectedMessages = new String[] {
+                        "Invalid Form Body",
+                        "401: Unauthorized",
+                        "Missing Permissions",
+                        "Unknown Channel",
+                        "Internal Server Error",
+                        "Not Implemented"
+                };
+
+                for (int i = 0; i < expectedErrors.length; i++) {
+                    int status = expectedErrors[i][0];
+                    int code = expectedErrors[i][1];
+                    String msg = expectedMessages[i];
+                    boolean threw = false;
+                    try {
+                        rest.requestObject("GET", "/err/" + status, null, null);
+                    } catch (VeiledApiException apiEx) {
+                        threw = true;
+                        assertEquals(status, apiEx.getStatusCode(), "HTTP " + status + " statusCode");
+                        assertEquals(code, apiEx.getErrorCode(), "HTTP " + status + " errorCode");
+                        assertTrue(apiEx.getMessage().contains(msg), "HTTP " + status + " message contains " + msg);
+                        assertTrue(apiEx.getResponseBody().contains(msg), "HTTP " + status + " responseBody");
+                    }
+                    assertTrue(threw, "Expected VeiledApiException for HTTP " + status);
+                }
+
+                boolean plainThrew = false;
+                try {
+                    rest.requestObject("GET", "/err/plain500", null, null);
+                } catch (VeiledApiException apiEx) {
+                    plainThrew = true;
+                    assertEquals(500, apiEx.getStatusCode(), "Plain 500 statusCode");
+                    assertEquals(0, apiEx.getErrorCode(), "Plain 500 errorCode");
+                    assertEquals("upstream error", apiEx.getResponseBody(), "Plain 500 responseBody");
+                }
+                assertTrue(plainThrew, "Expected VeiledApiException for plain-text 500");
+                pass("REST HTTP 400/401/403/404/500/501 VeiledApiException normalization");
+            }
+
+            try (VeiledRestClient retryClient = new VeiledRestClient(TEST_TOKEN, baseUrl, 3)) {
+                Map<String, Object> recovered = retryClient.requestObject("GET", "/rl/recover", null, null);
+                assertEquals(Boolean.TRUE, recovered.get("ok"), "429 retry recovery ok");
+                assertEquals(3, retrySuccessCalls.get(), "429 retry recovery attempt count");
+            }
+
+            try (VeiledRestClient exhaustClient = new VeiledRestClient(TEST_TOKEN, baseUrl, 2)) {
+                boolean exhausted = false;
+                try {
+                    exhaustClient.requestObject("GET", "/rl/exhaust", null, null);
+                } catch (VeiledApiException apiEx) {
+                    exhausted = true;
+                    assertEquals(429, apiEx.getStatusCode(), "429 exhaustion statusCode");
+                    assertTrue(apiEx.getMessage().contains("rate limited"), "429 exhaustion message");
+                }
+                assertTrue(exhausted, "Expected VeiledApiException when 429 retries exhaust");
+                assertEquals(3, retryExhaustCalls.get(), "429 exhaustion attempt count (maxRetries + 1)");
+                pass("REST 429 retry recovery & exhaustion");
+            }
+
+            try (VeiledRestClient auditClient = new VeiledRestClient(TEST_TOKEN, baseUrl, 0)) {
+                auditClient.request("DELETE", "/audit", null, "Spam wave: caf\u00e9 & cleanup/test");
+                assertEquals(
+                        "Spam%20wave%3A%20caf%C3%A9%20%26%20cleanup%2Ftest",
+                        capturedAuditReason.get(),
+                        "X-Audit-Log-Reason percent-encoding with %20 spaces");
+                pass("REST X-Audit-Log-Reason percent-encoding");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
     }
 
     private static void runLiveLoopbackConformance(Path serverScript) throws Exception {
