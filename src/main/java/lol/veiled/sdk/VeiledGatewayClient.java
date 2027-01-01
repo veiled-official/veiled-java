@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,6 +57,7 @@ public final class VeiledGatewayClient implements AutoCloseable {
     private final AtomicReference<String> sessionIdRef = new AtomicReference<>();
     private final AtomicReference<String> resumeGatewayUrlRef = new AtomicReference<>();
     private final AtomicLong heartbeatIntervalMsRef = new AtomicLong(0L);
+    private final AtomicBoolean resumeOnHello = new AtomicBoolean();
     private final AtomicInteger heartbeatAckCount = new AtomicInteger(0);
 
     private final Object inflaterLock = new Object();
@@ -95,6 +97,20 @@ public final class VeiledGatewayClient implements AutoCloseable {
                     webSocketRef.set(ws);
                     return ws;
                 });
+    }
+
+    public CompletableFuture<WebSocket> connectResuming(String sessionId, long sequence) {
+        if (sessionId == null || sessionId.isBlank() || sequence < 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Valid session and sequence required"));
+        }
+        if (webSocketRef.get() != null || !resumeOnHello.compareAndSet(false, true)) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Gateway is already connecting or connected"));
+        }
+        sessionIdRef.set(sessionId);
+        sequenceRef.set(sequence);
+        return connect().whenComplete((socket, error) -> {
+            if (error != null) resumeOnHello.set(false);
+        });
     }
 
     public CompletableFuture<WebSocket> sendIdentify() {
@@ -190,7 +206,11 @@ public final class VeiledGatewayClient implements AutoCloseable {
                     heartbeatIntervalMsRef.set(intervalMs);
                     startHeartbeatTimer(intervalMs);
                 }
-                sendIdentify();
+                if (resumeOnHello.getAndSet(false)) {
+                    sendResume(sessionIdRef.get(), sequenceRef.get());
+                } else {
+                    sendIdentify();
+                }
             }
             case OP_HEARTBEAT -> sendHeartbeat();
             case OP_HEARTBEAT_ACK -> {
