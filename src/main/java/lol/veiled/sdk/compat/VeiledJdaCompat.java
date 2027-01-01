@@ -78,9 +78,14 @@ public final class VeiledJdaCompat {
         for (String prefix : DISCORD_API_UNVERSIONED_PREFIXES) {
             if (matchesPrefix(url, prefix)) {
                 String suffix = url.substring(prefix.length());
-
-                if (suffix.startsWith("/v10/") || suffix.equals("/v10")) {
-                    return apiBase + suffix.substring(4);
+                if (suffix.startsWith("/v")) {
+                    int idx = 2;
+                    while (idx < suffix.length() && Character.isDigit(suffix.charAt(idx))) {
+                        idx++;
+                    }
+                    if (idx > 2 && (idx == suffix.length() || suffix.charAt(idx) == '/' || suffix.charAt(idx) == '?' || suffix.charAt(idx) == '#')) {
+                        return apiBase + suffix.substring(idx);
+                    }
                 }
                 return apiBase + suffix;
             }
