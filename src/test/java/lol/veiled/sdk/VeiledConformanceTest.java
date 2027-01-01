@@ -120,6 +120,14 @@ public final class VeiledConformanceTest {
                 VeiledJdaCompat.rewriteUrl("https://example.com/api/v10/users/@me"),
                 "Preserve non-Discord URL unchanged");
         assertEquals(
+                "https://api.veiled.lol/api/v10/users/@me",
+                VeiledJdaCompat.rewriteUrl("https://discord.com/api/v9/users/@me"),
+                "Rewrite discord.com/api/v9 without double version");
+        assertEquals(
+                "https://api.veiled.lol/api/v10/channels/123",
+                VeiledJdaCompat.rewriteUrl("https://canary.discord.com/api/v8/channels/123"),
+                "Rewrite canary.discord.com/api/v8 without double version");
+        assertEquals(
                 URI.create("https://api.veiled.lol/api/v10/users/@me"),
                 VeiledJdaCompat.rewriteUri(URI.create("https://discord.com/api/v10/users/@me")),
                 "Rewrite URI helper");
